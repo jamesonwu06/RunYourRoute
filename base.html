@@ -19,6 +19,7 @@
   <script src="elevation.js"></script>
   <script src="surface.js"></script>
   <script src="difficulty.js"></script>
+  <script src="draw.js"></script>
 
   <style>
     :root {
@@ -47,6 +48,7 @@
       pointer-events: none;
     }
     .toolbar > * { pointer-events: auto; }
+    .toolbar [hidden] { display: none !important; }
     .bubble {
       display: flex; flex-direction: column; justify-content: center;
       padding: 8px 16px;
@@ -120,6 +122,24 @@
       background: var(--accent); color: #fff; cursor: pointer; white-space: nowrap; box-shadow: var(--shadow);
     }
     button#find-routes:disabled { background: #cbd2d9; cursor: not-allowed; }
+
+    /* Mode switch and drawing tools */
+    .bubble .segmented button { padding: 4px 12px; }
+    .tool-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .bubble label.snap-toggle {
+      display: flex; align-items: center; gap: 5px; margin: 0; cursor: pointer;
+      font-size: 13px; font-weight: 600; color: var(--ink); text-transform: none; letter-spacing: 0;
+    }
+    .snap-toggle input { margin: 0; accent-color: var(--accent); }
+    .tool-btn {
+      padding: 4px 10px; font-size: 13px; color: var(--ink); cursor: pointer;
+      background: #fff; border: 1px solid #cbd2d9; border-radius: var(--radius);
+    }
+    .tool-btn:hover:not(:disabled) { background: var(--soft); }
+    .tool-btn:disabled { color: #9aa5b1; cursor: not-allowed; }
+    #results .hint { margin: 0; color: var(--ink); }
+    #results .progress { color: var(--ink); }
+    .draw-help { margin: 0; padding-left: 18px; line-height: 1.6; }
 
     /* Route list */
     #results { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 8px; }
@@ -195,6 +215,12 @@
       font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center;
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); pointer-events: none;
     }
+    .waypoint {
+      width: 20px; height: 20px; border-radius: 50%; cursor: grab;
+      background: #fff; border: 3px solid var(--accent); color: var(--ink);
+      font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+    }
     .chart-dot {
       width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 3px solid var(--ink);
       box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); pointer-events: none;
@@ -221,6 +247,14 @@
           <div id="start-status" class="start-status">Search or click the map to set a start</div>
         </div>
 
+        <div class="bubble">
+          <label>Mode</label>
+          <div class="segmented" id="app-mode">
+            <button type="button" data-value="find" class="active">Find loops</button>
+            <button type="button" data-value="draw">Draw</button>
+          </div>
+        </div>
+
         <div class="bubble search">
           <label for="place-search">Start</label>
           <input id="place-search" type="text" placeholder="Search a park, address or town" autocomplete="off">
@@ -233,7 +267,7 @@
           <datalist id="distance-ticks"></datalist>
         </div>
 
-        <div class="bubble">
+        <div class="bubble find-only">
           <label for="difficulty">Difficulty</label>
           <select id="difficulty">
             <option value="any">Any</option>
@@ -243,7 +277,7 @@
           </select>
         </div>
 
-        <div class="bubble">
+        <div class="bubble find-only">
           <label for="surface">Preferred surface</label>
           <select id="surface">
             <option value="any">Any</option>
@@ -253,7 +287,25 @@
           </select>
         </div>
 
-        <button id="find-routes" disabled>Find routes</button>
+        <button id="find-routes" class="find-only" disabled>Find routes</button>
+
+        <!-- Shown in Draw mode instead of the three bubbles above -->
+        <div class="bubble" id="draw-tools" hidden>
+          <label>Draw</label>
+          <div class="tool-row">
+            <div class="segmented" id="draw-tool">
+              <button type="button" data-value="click" class="active" title="Click the map to add points">Click</button>
+              <button type="button" data-value="sketch" title="Press and drag on the map to draw freehand">Sketch</button>
+            </div>
+            <label class="snap-toggle" title="New legs follow roads and paths. Off: straight lines.">
+              <input type="checkbox" id="snap-roads" checked> Snap to roads
+            </label>
+            <button type="button" class="tool-btn" id="draw-undo" title="Undo (Ctrl/⌘ Z)">Undo</button>
+            <button type="button" class="tool-btn" id="draw-close" title="Join the last point back to the start">Close loop</button>
+            <button type="button" class="tool-btn" id="draw-outback" title="Run back the way you came">Out &amp; back</button>
+            <button type="button" class="tool-btn" id="draw-clear">Clear</button>
+          </div>
+        </div>
       </header>
 
 
@@ -303,6 +355,7 @@
       hoverRouteId: null,
       is3D: true,
       mapStyle: 'light',
+      mode: 'find',         // 'find' = generated loops, 'draw' = your own route
     };
 
     // ---------- Units ----------
@@ -317,7 +370,7 @@
       light: 'https://tiles.openfreemap.org/styles/positron',
       outdoors: 'https://tiles.openfreemap.org/styles/liberty',
     };
-    const TERRAIN_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+    const TERRAIN_TILES = Elevation.TERRAIN_TILES; // drawn routes read their heights from these too
     // Long Island is flat; exaggerate the terrain so hills are visible in 3D.
     const TERRAIN_EXAGGERATION = 8;
     const PITCH_3D = 55;
@@ -349,6 +402,7 @@
       addRouteLayers();
       drawRoutes();
       drawSelectedRoute();
+      drawDraft();
     });
 
     function addTerrain() {
@@ -429,6 +483,18 @@
         id: 'major-roads', type: 'line', source: 'major-roads',
         paint: { 'line-color': Surface.MAJOR_ROAD_COLOR, 'line-width': 4, 'line-dasharray': [1.2, 1] },
       });
+
+      // Draw mode: legs still being worked out (dashed grey) and the freehand line as you sketch.
+      map.addSource('draft', { type: 'geojson', data: empty });
+      map.addSource('sketch', { type: 'geojson', data: empty });
+      map.addLayer({
+        id: 'draft', type: 'line', source: 'draft', layout: round,
+        paint: { 'line-color': '#616e7c', 'line-width': 3, 'line-dasharray': [1, 1.5] },
+      });
+      map.addLayer({
+        id: 'sketch', type: 'line', source: 'sketch', layout: round,
+        paint: { 'line-color': '#fc5200', 'line-width': 4, 'line-opacity': 0.8 },
+      });
     }
 
     // [lat, lng] -> [lng, lat] (our data uses lat first; MapLibre wants lng first)
@@ -497,17 +563,26 @@
             <path d="M4 14V2"/><path d="M4 2.5h8l-2 3 2 3H4" fill="#fff"/>
           </svg>
         </div>`;
-      el.addEventListener('click', (e) => e.stopPropagation()); // don't also count as a map click
+      el.addEventListener('click', (e) => {
+        e.stopPropagation(); // don't also count as a map click
+        // In Draw mode, clicking the start flag closes the loop (but not right after dragging it).
+        if (state.mode === 'draw' && !justDragged(startMarker)) closeLoop();
+      });
       return el;
     }
 
-    function setStart(lat, lng, label) {
+    // Some browsers fire a click when a dragged marker is let go; ignore those.
+    const justDragged = (marker) => marker && Date.now() - (marker.draggedAt || 0) < 400;
+
+    // Moves the start flag and updates the status line, without touching a drawn route.
+    function placeStart(lat, lng, label) {
       state.start = { lat, lng };
       if (!startMarker) {
         startMarker = new maplibregl.Marker({ element: makeStartMarkerElement(), draggable: true, anchor: 'bottom' })
           .setLngLat([lng, lat])
           .addTo(map);
         startMarker.on('dragend', () => {
+          startMarker.draggedAt = Date.now();
           const p = startMarker.getLngLat();
           setStart(p.lat, p.lng);
         });
@@ -519,8 +594,18 @@
       findButton.disabled = false;
     }
 
-    // Clicking a route selects it; clicking anywhere else sets the start point.
+    function setStart(lat, lng, label) {
+      placeStart(lat, lng, label);
+      if (state.mode === 'draw') startMovedWhileDrawing();
+    }
+
+    // Find mode: clicking a route selects it; clicking anywhere else sets the start point.
+    // Draw mode: see drawClick below.
     map.on('click', (e) => {
+      if (state.mode === 'draw') {
+        drawClick(e);
+        return;
+      }
       const hits = map.getLayer('routes-hit') ? map.queryRenderedFeatures(e.point, { layers: ['routes-hit'] }) : [];
       if (hits.length) {
         selectRoute(hits[0].properties.id);
@@ -573,6 +658,7 @@
       }
       state.goals.distanceMi = miles;
       state.goals.distanceKm = miles * KM_PER_MILE;
+      if (state.mode === 'draw') renderDrawing(); // the target shown next to your drawn route
 
       const name = locked && STOP_NAMES[miles] ? ` · ${STOP_NAMES[miles]}` : '';
       distanceValue.innerHTML = `${miles.toFixed(1)} mi${name}${locked ? ' <span class="lock">●</span>' : ''}`;
@@ -697,7 +783,10 @@
     map.on('mousemove', (e) => {
       if (!map.getLayer('routes-hit')) return;
       const hits = map.queryRenderedFeatures(e.point, { layers: ['routes-hit'] });
-      map.getCanvas().style.cursor = hits.length ? 'pointer' : '';
+      const drawing = state.mode === 'draw';
+      map.getCanvas().style.cursor = drawing && draw.tool === 'sketch' ? 'crosshair'
+        : hits.length ? 'pointer'
+        : drawing ? 'crosshair' : '';
       setHover(hits.length ? hits[0].properties.id : null);
     });
     map.on('mouseout', () => setHover(null));
@@ -809,6 +898,377 @@
         onHover: (p) => chartDot.setLngLat([p.lng, p.lat]).addTo(map),
         onLeave: () => chartDot.remove(),
       });
+    }
+
+    // ---------- Draw your own route ----------
+    // The route itself (waypoints and legs) lives in draw.js; this part is the map and buttons.
+    const DRAW_COLOR = '#fc5200';
+    const MAX_UNDO = 100;
+    const SKETCH_MIN_PX = 6; // while sketching, add a point each time the pointer moves this far
+
+    const draw = {
+      route: DrawRoute.create(),
+      history: [],     // earlier versions of the route, for Undo
+      tool: 'click',   // 'click' adds waypoints; 'sketch' draws freehand while you drag
+      snap: true,      // new legs follow roads and paths
+      markers: [],     // markers for waypoints 1, 2, ... (the start flag is waypoint 0)
+    };
+    const legCache = new Map(); // finished leg paths, so Undo doesn't ask the server again
+
+    // --- Mode switch ---
+    const appModeEl = document.getElementById('app-mode');
+    appModeEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (btn && btn.dataset.value !== state.mode) setMode(btn.dataset.value);
+    });
+
+    function setMode(mode) {
+      state.mode = mode;
+      setActive(appModeEl, mode);
+      document.querySelectorAll('.find-only').forEach((el) => { el.hidden = mode !== 'find'; });
+      document.getElementById('draw-tools').hidden = mode !== 'draw';
+
+      clearRoutes();
+      draw.route = DrawRoute.create();
+      draw.history = [];
+      if (mode === 'draw' && state.start) draw.route.points.push({ ...state.start });
+      setTool('click');
+      syncWaypointMarkers();
+      drawDraft();
+      renderDrawing();
+    }
+
+    // --- Tools ---
+    const drawToolEl = document.getElementById('draw-tool');
+    drawToolEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (btn) setTool(btn.dataset.value);
+    });
+
+    function setTool(tool) {
+      draw.tool = tool;
+      setActive(drawToolEl, tool);
+      // While sketching, dragging draws instead of moving the map.
+      if (state.mode === 'draw' && tool === 'sketch') map.dragPan.disable();
+      else map.dragPan.enable();
+      renderDrawing();
+    }
+
+    document.getElementById('snap-roads').addEventListener('change', (e) => { draw.snap = e.target.checked; });
+    const newLegMode = () => (draw.snap ? 'snap' : 'straight');
+
+    const undoButton = document.getElementById('draw-undo');
+    const closeButton = document.getElementById('draw-close');
+    const outBackButton = document.getElementById('draw-outback');
+    const clearButton = document.getElementById('draw-clear');
+    undoButton.addEventListener('click', undo);
+    closeButton.addEventListener('click', closeLoop);
+    outBackButton.addEventListener('click', () => {
+      saveForUndo();
+      if (DrawRoute.outAndBack(draw.route)) updateDrawing(); else draw.history.pop();
+    });
+    clearButton.addEventListener('click', () => {
+      saveForUndo();
+      draw.route = DrawRoute.create();
+      if (state.start) draw.route.points.push({ ...state.start });
+      updateDrawing();
+    });
+    document.addEventListener('keydown', (e) => {
+      const typing = e.target.closest && e.target.closest('input, select, textarea');
+      if (state.mode === 'draw' && !typing && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        undo();
+      }
+    });
+
+    function updateDrawButtons() {
+      const r = draw.route;
+      undoButton.disabled = draw.history.length === 0;
+      closeButton.disabled = r.closed || r.points.length < 2;
+      outBackButton.disabled = r.closed || r.points.length < 2;
+      clearButton.disabled = r.points.length < 2;
+    }
+
+    // --- Undo ---
+    function saveForUndo() {
+      draw.history.push(DrawRoute.clone(draw.route));
+      if (draw.history.length > MAX_UNDO) draw.history.shift();
+    }
+
+    function undo() {
+      if (draw.history.length === 0) return;
+      draw.route = draw.history.pop();
+      const start = draw.route.points[0];
+      if (start) placeStart(start.lat, start.lng);
+      else if (state.start) draw.route.points.push({ ...state.start }); // keep the start flag in use
+      updateDrawing();
+    }
+
+    function closeLoop() {
+      saveForUndo();
+      if (DrawRoute.close(draw.route, newLegMode())) updateDrawing(); else draw.history.pop();
+    }
+
+    // --- Editing with the mouse ---
+    function drawClick(e) {
+      if (draw.tool === 'sketch') return; // sketching uses press-and-drag instead
+      const { lat, lng } = e.lngLat;
+      if (!state.start) {
+        setStart(lat, lng);
+        return;
+      }
+      const r = draw.route;
+      // Clicking on the route adds a waypoint there (drag it to reshape the route).
+      const onLine = map.getLayer('routes-hit') && map.queryRenderedFeatures(e.point, { layers: ['routes-hit'] }).length > 0;
+      const near = onLine && DrawRoute.nearestSegment(r, lat, lng);
+      saveForUndo();
+      if (near) DrawRoute.insertPoint(r, near.leg, near.segment, near.t);
+      else DrawRoute.addPoint(r, { lat, lng }, newLegMode());
+      updateDrawing();
+    }
+
+    function startMovedWhileDrawing() {
+      const r = draw.route;
+      if (r.points.length === 0) {
+        r.points.push({ ...state.start });
+      } else {
+        saveForUndo();
+        DrawRoute.movePoint(r, 0, state.start);
+      }
+      updateDrawing();
+    }
+
+    function makeWaypointMarker() {
+      const el = document.createElement('div');
+      el.className = 'waypoint';
+      el.title = 'Drag to move · click to remove';
+      const marker = new maplibregl.Marker({ element: el, draggable: true }).setLngLat([0, 0]).addTo(map);
+      const index = () => draw.markers.indexOf(marker) + 1;
+
+      marker.on('dragstart', () => { marker.dragging = true; });
+      marker.on('dragend', () => {
+        marker.dragging = false;
+        marker.draggedAt = Date.now();
+        const p = marker.getLngLat();
+        saveForUndo();
+        DrawRoute.movePoint(draw.route, index(), { lat: p.lat, lng: p.lng });
+        updateDrawing();
+      });
+      el.addEventListener('click', (e) => {
+        e.stopPropagation(); // don't also add a point underneath
+        if (justDragged(marker)) return;
+        saveForUndo();
+        DrawRoute.removePoint(draw.route, index());
+        updateDrawing();
+      });
+      return marker;
+    }
+
+    // One marker per waypoint after the start, numbered in order.
+    function syncWaypointMarkers() {
+      const points = state.mode === 'draw' ? draw.route.points : [];
+      const wanted = Math.max(points.length - 1, 0);
+      while (draw.markers.length > wanted) draw.markers.pop().remove();
+      while (draw.markers.length < wanted) draw.markers.push(makeWaypointMarker());
+      draw.markers.forEach((marker, k) => {
+        const p = points[k + 1];
+        marker.getElement().textContent = k + 1;
+        if (!marker.dragging) marker.setLngLat([p.lng, p.lat]);
+      });
+    }
+
+    // --- Sketching (freehand) ---
+    const canvasBox = map.getCanvasContainer();
+    let sketch = null; // { latlngs: [[lat, lng], ...], lastPx: [x, y] } while drawing
+
+    function eventLatLng(e) {
+      const rect = canvasBox.getBoundingClientRect();
+      const p = map.unproject([e.clientX - rect.left, e.clientY - rect.top]);
+      return [p.lat, p.lng];
+    }
+    function setSketchLine(latlngs) {
+      const source = map.getSource('sketch');
+      if (source) source.setData(collection(latlngs.length > 1 ? [line(latlngs, {})] : []));
+    }
+
+    canvasBox.addEventListener('pointerdown', (e) => {
+      if (state.mode !== 'draw' || draw.tool !== 'sketch' || e.button !== 0) return;
+      if (e.target.closest('.maplibregl-marker')) return; // dragging a waypoint, not sketching
+      sketch = { latlngs: [eventLatLng(e)], lastPx: [e.clientX, e.clientY] };
+      canvasBox.setPointerCapture(e.pointerId);
+    });
+    canvasBox.addEventListener('pointermove', (e) => {
+      if (!sketch) return;
+      if (Math.hypot(e.clientX - sketch.lastPx[0], e.clientY - sketch.lastPx[1]) < SKETCH_MIN_PX) return;
+      sketch.lastPx = [e.clientX, e.clientY];
+      sketch.latlngs.push(eventLatLng(e));
+      setSketchLine(sketch.latlngs);
+    });
+    canvasBox.addEventListener('pointerup', finishSketch);
+    canvasBox.addEventListener('pointercancel', finishSketch);
+
+    function finishSketch() {
+      if (!sketch) return;
+      const pts = sketch.latlngs;
+      sketch = null;
+      setSketchLine([]);
+      if (pts.length < 2) return;
+
+      const r = draw.route;
+      saveForUndo();
+      if (!state.start) {
+        const [lat, lng] = pts.shift();
+        placeStart(lat, lng);
+        r.points = [{ lat, lng }];
+      }
+      // The sketch becomes one leg: from the last waypoint, along the drawn line, to where you let go.
+      const [lat, lng] = pts.pop();
+      DrawRoute.addPoint(r, { lat, lng }, 'sketch', pts);
+      updateDrawing();
+    }
+
+    // --- Working out each leg's path ---
+    // Starts work on any leg that's new or whose ends moved, and redraws now (with
+    // dashed placeholders) and again as each leg arrives.
+    function updateDrawing() {
+      const r = draw.route;
+      DrawRoute.staleLegs(r).forEach((i) => {
+        const leg = r.legs[i];
+        const key = DrawRoute.legKey(r, i);
+        if (leg.pendingKey === key) return; // already on its way
+        leg.pendingKey = key;
+        const [from, to] = DrawRoute.legEnds(r, i);
+        workOutLeg(leg, from, to, key).then((result) => {
+          if (leg.pendingKey !== key) return; // the leg changed again meanwhile
+          leg.pendingKey = null;
+          leg.result = result;
+          leg.resultKey = key;
+          leg.note = result.note;
+          renderDrawing();
+        });
+      });
+      renderDrawing();
+    }
+
+    async function workOutLeg(leg, from, to, key) {
+      const cacheKey = leg.mode === 'sketch' ? `${key}|${JSON.stringify(leg.via)}` : key;
+      if (legCache.has(cacheKey)) return legCache.get(cacheKey);
+
+      let result;
+      let note = null;
+      if (leg.mode === 'snap') {
+        try {
+          const found = await BRouter.routeBetween(from, to);
+          result = { coords: found.coords, extras: found.feature.properties.extras };
+        } catch (err) {
+          console.warn('No path between waypoints:', err);
+          note = 'No runnable path was found for one leg, so it\'s drawn as a straight line. Try moving a point.';
+        }
+      }
+      if (!result) {
+        result = { coords: DrawRoute.straightLatLngs(from, leg.via, to), extras: {} };
+      }
+
+      // Heights from the terrain tiles for every leg, so legs of all kinds compare fairly.
+      const heights = await Elevation.sampleTerrain(result.coords);
+      result = { ...result, coords: result.coords.map((c, i) => [c[0], c[1], heights[i] ?? c[2]]) };
+
+      if (note) return { ...result, note }; // not kept: it may work next time
+      legCache.set(cacheKey, result);
+      return result;
+    }
+
+    // --- Showing the drawn route ---
+    function drawDraft() {
+      const source = map.getSource('draft');
+      if (!source) return;
+      const r = draw.route;
+      const placeholders = state.mode !== 'draw' ? [] : DrawRoute.staleLegs(r).map((i) => {
+        const [a, b] = DrawRoute.legEnds(r, i);
+        return line([[a.lat, a.lng], [b.lat, b.lng]], {});
+      });
+      source.setData(collection(placeholders));
+    }
+
+    // Joins the legs into one route and shows it with the same stats, chart, surface
+    // colors and mile markers as a found loop.
+    function renderDrawing() {
+      if (state.mode !== 'draw') return;
+      syncWaypointMarkers();
+      drawDraft();
+      updateDrawButtons();
+
+      const r = draw.route;
+      if (r.legs.length === 0) {
+        state.routes = [];
+        state.selectedRouteId = null;
+        drawRoutes();
+        drawSelectedRoute();
+        clearMileMarkers();
+        document.getElementById('route-detail').hidden = true;
+        document.getElementById('elevation-strip').hidden = true;
+        document.getElementById('map-wrap').classList.remove('has-strip');
+        renderDrawPanel(null);
+        return;
+      }
+
+      const joined = DrawRoute.combine(r);
+      const route = { id: 'drawn', name: 'Your route', color: DRAW_COLOR, coords: joined.coords, feature: joined.feature };
+      const prof = Elevation.profile(route.coords);
+      route.distanceKm = prof[prof.length - 1].d;
+      route.elevation = Elevation.stats(route.coords);
+      route.surface = Surface.breakdown(route);
+      route.majorRoadM = Surface.majorRoadM(route);
+      route.difficulty = Difficulty.rate(route);
+
+      state.routes = [route];
+      state.selectedRouteId = route.id;
+      drawRoutes();
+      drawSelectedRoute();
+      drawMileMarkers(route);
+      renderDetail(route);
+      renderDrawPanel(route);
+    }
+
+    function renderDrawPanel(route) {
+      const r = draw.route;
+      let html = '';
+      if (!state.start) {
+        html += '<p class="hint">Click the map or search a place to set your start.</p>';
+      } else if (!route) {
+        html += `<p class="hint">${draw.tool === 'sketch' ? 'Press and drag on the map to draw.' : 'Click the map to add your next point.'}</p>`;
+      } else {
+        const d = route.difficulty;
+        const leftKm = state.goals.distanceKm - route.distanceKm;
+        const vsTarget = Math.abs(leftKm) < 0.05 ? 'right on target'
+          : leftKm > 0 ? `${formatMiles(leftKm)} to go` : `${formatMiles(-leftKm)} over`;
+        html += `
+          <div class="route-card selected">
+            <span class="route-swatch" style="background:${route.color}"></span>
+            <div class="body">
+              <div class="top">
+                <span class="name">${route.name}${r.closed ? ' (loop)' : ''}</span>
+                <span class="badge" style="background:${d.color}">${d.label}</span>
+              </div>
+              <div class="meta">${formatMiles(route.distanceKm)} · ↑ ${formatFeet(route.elevation.ascentM)}</div>
+              <div class="progress">Target ${state.goals.distanceMi.toFixed(1)} mi: ${vsTarget}</div>
+              ${Surface.barHTML(route.surface)}
+            </div>
+          </div>`;
+      }
+      if (r.legs.some((l) => l.pendingKey)) html += '<div>Finding paths…</div>';
+      const notes = [...new Set(r.legs.map((l) => l.note).filter(Boolean))];
+      notes.forEach((n) => { html += `<div class="note">${n}</div>`; });
+      html += `
+        <ul class="draw-help">
+          <li>Click the map to add a point. With <b>Snap to roads</b> on, the route follows roads and paths; off, it's a straight line.</li>
+          <li><b>Sketch</b>: press and drag to draw freehand.</li>
+          <li>Drag a point to move it. Click it to remove it.</li>
+          <li>Click the route to add a point there, then drag it.</li>
+          <li>Click the start flag to close the loop. Ctrl/⌘ Z undoes.</li>
+        </ul>`;
+      resultsEl.innerHTML = html;
+      resultsPanel.hidden = false;
     }
 
     // Redraw the chart at the new width when the window size changes.

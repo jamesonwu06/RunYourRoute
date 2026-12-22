@@ -1,4 +1,5 @@
-// brouter.js — loop routes from the public BRouter server (https://brouter.de), no API key needed.
+// brouter.js — loops and point-to-point legs from the public BRouter server
+// (https://brouter.de), no API key needed.
 //
 // We upload our own "runner" routing rules, which refuse major roads, so loops are
 // built around them instead of being thrown away afterwards.
@@ -134,16 +135,17 @@ assign initialcost 0
     return { surface: { values: surface }, waytype: { values: waytype } };
   }
 
-  // ---------- Fetching loops ----------
-  async function fetchLoop(start, radiusM, direction, id) {
+  // ---------- Asking the server for a route ----------
+  const lonLat = (p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`;
+
+  // One request with our runner rules. `extraParams` picks the kind of route.
+  async function request(points, extraParams = {}) {
     const params = new URLSearchParams({
-      lonlats: `${start.lng.toFixed(6)},${start.lat.toFixed(6)}`,
+      lonlats: points.map(lonLat).join('|'),
       profile: await profileId(),
       alternativeidx: '0',
       format: 'geojson',
-      engineMode: '4', // round trip
-      roundTripDistance: String(Math.round(radiusM)),
-      direction: String(direction),
+      ...extraParams,
     });
     const res = await fetch(`${SERVER}?${params}`);
     if (!res.ok) {
@@ -154,13 +156,95 @@ assign initialcost 0
 
     const feature = (await res.json()).features[0];
     return {
-      id,
       source: 'brouter',
       coords: feature.geometry.coordinates.map(([lng, lat, ele]) => [lat, lng, ele]),
       distanceKm: Number(feature.properties['track-length']) / 1000,
       // Same shape as an OpenRouteService result, so surface.js works unchanged.
       feature: { properties: { extras: buildExtras(feature) } },
     };
+  }
+
+  // ---------- Removing dead-end spurs ----------
+  // Round trips often run down a street to a turning point and straight back the same way.
+  // Runners don't want those, so cut them out: ... A B X B A ... becomes ... A ...
+  // (A "stick" out of a dead-end start isn't cut: it doesn't double back on itself in one go.)
+  // Works on any route shaped { coords: [[lat, lng, ele]], feature: { properties: { extras } } }.
+
+  // Two path points count as the same place if they're within about 2 m.
+  const samePlace = (a, b) => Math.abs(a[0] - b[0]) < 0.00002 && Math.abs(a[1] - b[1]) < 0.000026;
+
+  function removeSpurs(route) {
+    const extras = route.feature.properties.extras || {};
+    // One surface / way-type code per stretch (stretch i runs from point i to point i + 1).
+    const perStretch = (info) => {
+      const codes = new Array(Math.max(route.coords.length - 1, 0)).fill(null);
+      if (info) for (const [from, to, code] of info.values) for (let i = from; i < to && i < codes.length; i++) codes[i] = code;
+      return codes;
+    };
+    const pts = route.coords.slice();
+    const surface = perStretch(extras.surface);
+    const waytype = perStretch(extras.waytype);
+    const removeStretches = (at, count) => { surface.splice(at, count); waytype.splice(at, count); };
+
+    // Repeated points hide turnarounds (... B X X B ...), so drop them first.
+    for (let i = pts.length - 1; i > 0; i--) {
+      if (samePlace(pts[i], pts[i - 1])) { pts.splice(i, 1); removeStretches(i - 1, 1); }
+    }
+
+    // A turnaround at point i: the points either side of it are the same place.
+    // Widen it while the way out and the way back keep matching, then cut it out.
+    let i = 1;
+    let cut = false;
+    while (i < pts.length - 1) {
+      if (!samePlace(pts[i - 1], pts[i + 1])) { i++; continue; }
+      let k = 1;
+      while (i - k - 1 >= 0 && i + k + 1 < pts.length && samePlace(pts[i - k - 1], pts[i + k + 1])) k++;
+      pts.splice(i - k + 1, 2 * k);  // keep point i - k, drop the spur and the duplicate of i - k
+      removeStretches(i - k, 2 * k);
+      cut = true;
+      i = Math.max(1, i - k); // the join can uncover another turnaround
+    }
+    if (!cut) return route;
+    if (pts.length < 3) return route; // the whole route was one out-and-back; nothing sensible to keep
+
+    // Codes back into [from, to, code] ranges.
+    const ranges = (codes) => {
+      const values = [];
+      codes.forEach((code, s) => {
+        if (code === null) return;
+        const last = values[values.length - 1];
+        if (last && last[2] === code && last[1] === s) last[1] = s + 1;
+        else values.push([s, s + 1, code]);
+      });
+      return { values };
+    };
+    let km = 0;
+    for (let s = 1; s < pts.length; s++) km += Elevation.haversineKm(pts[s - 1], pts[s]);
+
+    return {
+      ...route,
+      coords: pts,
+      distanceKm: km,
+      feature: { properties: { extras: { surface: ranges(surface), waytype: ranges(waytype) } } },
+    };
+  }
+
+  // ---------- Point to point (for drawing your own route) ----------
+  // The runner-friendly way between two points {lat, lng}, following roads and paths.
+  // Returns { coords: [[lat, lng, ele]], distanceKm, feature: { properties: { extras } } }.
+  function routeBetween(from, to) {
+    return request([from, to]);
+  }
+
+  // ---------- Fetching loops ----------
+  async function fetchLoop(start, radiusM, direction, id) {
+    const route = await request([start], {
+      engineMode: '4', // round trip
+      roundTripDistance: String(Math.round(radiusM)),
+      direction: String(direction),
+    });
+    // Trimmed before it's measured, so the distance correction makes up what the spurs added.
+    return { id, ...removeSpurs(route) };
   }
 
   // One loop as close to the target distance as we can get: if it comes back too long,
@@ -209,5 +293,5 @@ assign initialcost 0
     return routes.slice(0, count);
   }
 
-  return { findLoops };
+  return { findLoops, routeBetween, removeSpurs };
 })();

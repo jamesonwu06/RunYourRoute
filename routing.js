@@ -65,13 +65,15 @@ const Routing = (() => {
     const data = await res.json();
     const feature = data.features[0];
 
-    return {
+    const route = {
       id: seed,
-      // Leaflet wants [lat, lng]; keep elevation as the third value.
+      // Our data uses [lat, lng]; keep elevation as the third value.
       coords: feature.geometry.coordinates.map(([lng, lat, ele]) => [lat, lng, ele]),
       distanceKm: feature.properties.summary.distance / 1000,
-      feature, // full response kept for elevation/surface/difficulty modules
+      feature, // response kept for its surface/way-type info (feature.properties.extras)
     };
+    // Cut out dead-end spurs (see brouter.js), before the distance is checked against the target.
+    return BRouter.removeSpurs(route);
   }
 
   // One loop whose real distance is as close to the target as we can get.

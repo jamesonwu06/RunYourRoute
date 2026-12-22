@@ -145,5 +145,49 @@ const Elevation = (() => {
     });
   }
 
-  return { stats, profile, renderChart };
+  // ---------- Elevation from terrain tiles ----------
+  // For drawn routes: the same free terrain tiles the 3D map uses. Each tile is a PNG
+  // whose pixel colors encode height (the "terrarium" format).
+  const TERRAIN_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+  const TERRAIN_ZOOM = 14; // about 7 m per pixel on Long Island
+  const tileCache = new Map(); // "x/y" -> Promise of pixel data (or null if it failed)
+
+  function loadTile(x, y) {
+    const key = `${x}/${y}`;
+    if (!tileCache.has(key)) {
+      tileCache.set(key, new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = 256;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0);
+          resolve(ctx.getImageData(0, 0, 256, 256).data);
+        };
+        img.onerror = () => { tileCache.delete(key); resolve(null); }; // retry next time
+        img.src = TERRAIN_TILES.replace('{z}', TERRAIN_ZOOM).replace('{x}', x).replace('{y}', y);
+      }));
+    }
+    return tileCache.get(key);
+  }
+
+  // Heights in meters for a list of [lat, lng] points (null where a tile failed to load).
+  function sampleTerrain(latlngs) {
+    const n = 2 ** TERRAIN_ZOOM;
+    return Promise.all(latlngs.map(async ([lat, lng]) => {
+      const latR = (lat * Math.PI) / 180;
+      const xf = ((lng + 180) / 360) * n;
+      const yf = ((1 - Math.log(Math.tan(latR) + 1 / Math.cos(latR)) / Math.PI) / 2) * n;
+      const tx = Math.floor(xf), ty = Math.floor(yf);
+      const data = await loadTile(tx, ty);
+      if (!data) return null;
+      const px = Math.min(255, Math.floor((xf - tx) * 256));
+      const py = Math.min(255, Math.floor((yf - ty) * 256));
+      const i = (py * 256 + px) * 4;
+      return data[i] * 256 + data[i + 1] + data[i + 2] / 256 - 32768;
+    }));
+  }
+
+  return { stats, profile, renderChart, sampleTerrain, haversineKm, TERRAIN_TILES };
 })();
