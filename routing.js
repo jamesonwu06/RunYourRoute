@@ -1,4 +1,5 @@
-// routing.js — asks OpenRouteService for loop routes of a target length.
+// routing.js — finds loop routes of a target length.
+// Tries BRouter first (brouter.js); OpenRouteService below is the fallback.
 //
 // The API key (ORS_API_KEY) lives in config.js, which is kept out of git.
 // To set it up, copy config.example.js to config.js and paste your key there.
@@ -108,14 +109,30 @@ const Routing = (() => {
     };
   }
 
-  // Several different loops from the same start point.
+  // Several different loops from the same start point, from BRouter (see brouter.js).
+  // BRouter avoids major roads while building loops and needs no key. If it fails
+  // (its public server is volunteer-run), fall back to OpenRouteService.
   //
   // options.isAcceptable(route): optional check (e.g. "avoids major roads").
-  // If fewer than options.wanted loops pass it, up to EXTRA_ROUTE_COUNT more are requested.
+  // options.wanted: how many loops we'd like to end up with.
   async function findLoopRoutes(start, goals, options = {}) {
-    if (!hasOrsKey()) {
-      throw new Error(MISSING_KEY_MESSAGE);
+    let brouterError = null;
+    try {
+      return await BRouter.findLoops(start, goals, ROUTE_COUNT);
+    } catch (err) {
+      brouterError = err;
+      console.warn('BRouter failed; falling back to OpenRouteService.', err);
     }
+
+    if (!hasOrsKey()) {
+      throw new Error(`Couldn't find routes (${brouterError.message}). ${MISSING_KEY_MESSAGE}`);
+    }
+    return findOrsLoopRoutes(start, goals, options);
+  }
+
+  // OpenRouteService version (the fallback). Its loops can run along major roads, so
+  // any that fail options.isAcceptable are topped up with extra requests.
+  async function findOrsLoopRoutes(start, goals, options = {}) {
     const isAcceptable = options.isAcceptable || (() => true);
     const wanted = options.wanted || 3;
 
