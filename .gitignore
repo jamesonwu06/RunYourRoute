@@ -1,0 +1,6 @@
+# Private settings: holds the OpenRouteService API key
+config.js
+
+# Editor and OS files
+.vscode/
+.DS_Store
